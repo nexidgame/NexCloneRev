@@ -1,0 +1,99 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Sumber engine BlackBox. Ubah lewat variabel repo (Settings > Secrets and variables > Actions > Variables)
+  # bila ingin fork/cabang/commit lain: BLACKBOX_REPO (mis. ALEX5402/NewBlackbox), BLACKBOX_REF (cabang/tag/SHA).
+  BLACKBOX_REPO: ${{ vars.BLACKBOX_REPO || 'ALEX5402/NewBlackbox' }}
+  BLACKBOX_REF: ${{ vars.BLACKBOX_REF }}
+  BLACKBOX_NDK: 29.0.13846066
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      # Membangun engine BlackBox (AAR) dari sumbernya. Bila gagal, build lanjut TANPA engine
+      # (UI tetap jadi, hanya belum bisa mengkloning) dan peringatannya tampil di ringkasan job.
+      - name: Build engine BlackBox
+        id: engine
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;${BLACKBOX_NDK}" "platforms;android-35" "build-tools;35.0.0"
+
+          git clone --depth 1 ${BLACKBOX_REF:+--branch "$BLACKBOX_REF"} "https://github.com/${BLACKBOX_REPO}.git" blackbox-src || {
+            # BLACKBOX_REF berupa SHA: clone penuh lalu checkout
+            rm -rf blackbox-src
+            git clone "https://github.com/${BLACKBOX_REPO}.git" blackbox-src
+            git -C blackbox-src checkout "$BLACKBOX_REF"
+          }
+          echo "BlackBox commit: $(git -C blackbox-src rev-parse HEAD)"
+
+          cd blackbox-src
+          if [ -x ./gradlew ]; then GR=./gradlew; else GR=gradle; fi
+          $GR :Bcore:assembleRelease :black-reflection:assemble --no-daemon --stacktrace
+
+          mkdir -p ../app/libs
+          find . -path "*/build/outputs/aar/*release*.aar" -exec cp -v {} ../app/libs/ \;
+          find black-reflection -path "*/build/outputs/aar/*release*.aar" -exec cp -v {} ../app/libs/ \; || true
+          find black-reflection -path "*/build/libs/*.jar" ! -name "*sources*" ! -name "*javadoc*" -exec cp -v {} ../app/libs/ \; || true
+          ls ../app/libs/*.aar >/dev/null  # gagal bila AAR Bcore tidak terbentuk
+
+          # Catat dependensi eksternal Bcore & black-reflection agar ikut dipasang di app.
+          {
+            echo "# otomatis dari workflow"
+            echo "org.lsposed.hiddenapibypass:hiddenapibypass:4.3"
+            for f in Bcore/build.gradle black-reflection/build.gradle; do
+              [ -f "$f" ] && grep -hoE "(implementation|api)[ (]+['\"][^'\"]+['\"]" "$f" \
+                | grep -oE "['\"][^'\"]+['\"]" | tr -d "'\"" \
+                | grep -E "^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.+-]+$" | grep -v '\$' || true
+            done
+          } > ../app/libs/engine-deps.txt
+          cat ../app/libs/engine-deps.txt
+
+      - name: Ringkasan engine
+        if: always()
+        shell: bash
+        run: |
+          if ls app/libs/*.aar >/dev/null 2>&1; then
+            echo "### Engine BlackBox: AKTIF" >> "$GITHUB_STEP_SUMMARY"
+            ls -1 app/libs >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Engine BlackBox: GAGAL dibangun, APK dibuat TANPA engine" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Build engine BlackBox gagal. Lihat log langkah 'Build engine BlackBox'."
+          fi
+
+      - name: Build debug & release APK
+        run: >
+          gradle assembleDebug assembleRelease --stacktrace
+          -Pengine.dependency="${{ vars.ENGINE_DEPENDENCY }}"
+          -Ptarget.sdk="${{ vars.TARGET_SDK }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexCloneRev-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexCloneRev-release
+          path: app/build/outputs/apk/release/*.apk
